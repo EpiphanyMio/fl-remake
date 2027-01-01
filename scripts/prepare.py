@@ -146,11 +146,23 @@ def hpss(ref,stack,scratch):
         transient[start:stop]=x-tonal[start:stop]
     return [('Tonal',None,tonal),('Transient',None,transient)]
 
+def grid_frame(tick,bpm):
+    # Exact nearest-even sample boundary; an accepted FL tempo is an integer milli-BPM.
+    q,r=divmod(tick*60*44100*1000,96*round(bpm*1000))
+    den=96*round(bpm*1000)
+    return q+int(2*r>den or (2*r==den and q%2==1))
+
+def cover(n,bpm,unit=1):
+    # Smallest count of 'unit'-tick steps whose rounded boundary covers all n frames.
+    num=unit*60*44100*1000;den=96*round(bpm*1000)
+    k=(n*den+num-1)//num
+    if k>1 and grid_frame((k-1)*unit,bpm)>=n:k-=1
+    return k
+
 def regions(tracks,n,bpm,bars,mode):
     step=60*R/(96*bpm)
-    def frame(t):return min(n,round(t*step))
-    end=math.ceil(n/step)
-    while end>1 and frame(end-1)==n:end-=1
+    def frame(t):return min(n,grid_frame(t,bpm))
+    end=cover(n,bpm)
     cuts=[]
     for bar in range(bars):
         start=384*bar
@@ -233,6 +245,8 @@ def prepare(args):
     inputs=([source] if source else [])+[p for _,p in stems]
     if any(not p.is_file() or p.suffix.lower() not in EXTS for p in inputs):raise ValueError('Select local audio files')
     fingerprints={p:sha(p) for p in inputs}
+    if len(set(fingerprints.values()))!=len(inputs):
+        raise ValueError('Duplicate input content: the same file bytes were supplied under different names. Select each source once')
     kind='stems' if stems else args.layers
     with tempfile.TemporaryDirectory(prefix='fl-decode-') as td, contextlib.ExitStack() as stack:
         scratch=Path(td)
@@ -242,7 +256,7 @@ def prepare(args):
             tracks.append((label,p,a))
             if out is not None:
                 lanes=len(stems) or (2 if kind in ('split','hpss') else 1)
-                if len(a)>round((4094//lanes)*384*(60*R/(96*bpm))):
+                if len(a)>grid_frame((4094//lanes)*384,bpm):
                     raise ValueError('Project exceeds sampler channel budget. Use fewer lanes')
         ref=decode(source,scratch/'source.raw',stack) if source and stems else (tracks[0][2] if len(tracks)==1 else None)
         lengths=[len(a) for label,p,a in tracks]+([len(ref)] if ref is not None else [])
@@ -270,9 +284,7 @@ def prepare(args):
         print(json.dumps(analysis,ensure_ascii=False,indent=2))
         if out is None:return
         # Count the rounded frame boundaries strictly before EOF (including frame 0).
-        step=60*R/(96*bpm)
-        bars=math.ceil(n/(384*step))
-        while bars>1 and round((bars-1)*384*step)>=n:bars-=1
+        bars=cover(n,bpm,384)
         inventory=[dict(label=label,sha256=fingerprints[p],decoded_frames=len(a),tail_pad_frames=n-len(a)) for label,p,a in tracks]
         if kind=='split':tracks=layers(ref,stack,scratch)
         elif kind=='hpss':tracks=hpss(ref,stack,scratch)

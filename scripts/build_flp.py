@@ -62,7 +62,7 @@ def drive(path,tr,inline=False):
     for j,t in enumerate(tr):
         lid=t['j']
         vals={64:j,21:0,203:t['name'],128:color(t['color']),22:lid+1,145:lid,143:3,
-              196:'../publish/Sounds/'+Path(t['path']).name if inline else t['path']}
+              196:Path(t['path']).name if inline else t['path']}
         for n,v in e[28:70]:
             if n==219:v=v[:4]+u(t['vol'])+v[8:]
             chans.append((n,vals.get(n,v)))
@@ -252,17 +252,18 @@ def write_project(args):
     package=job/'Remake.zip'
     if any(os.path.lexists(p) for p in [package,dest,portable,receipt,job/"publish"/"Remake.wav"]):raise FileExistsError("Build requires a new revision; preserve old projects")
     with tempfile.TemporaryDirectory(dir=job/'work',prefix='.candidate-') as td:
-        stage=Path(td);main=stage/'local.flp';alt=stage/'relative.flp';report=stage/'build.json'
+        stage=Path(td);main=stage/'local.flp';alt=stage/'portable.flp';report=stage/'build.json'
         for inline,path in [(False,main),(True,alt)]:
             drive(path,tr,inline);h,e=read(path)
             if int.from_bytes(h[10:12],'little')!=len(tr) or sum(n==64 for n,v in e)!=len(tr) or any(len(v)%24 for n,v in e if n==224) or sum(len(v)//24 for n,v in e if n==224)!=len(tr):raise ValueError("FLP event mismatch")
             verify(e,tr,inline)
         hashes['publish/Remake.flp']=sha(main);hashes['work/Remake.flp']=sha(alt)
         bundle=stage/'Remake.zip'
-        archive(job,bundle,hashes,alt,files,template_hash)
+        archive_members=archive(job,bundle,alt,files)
         dump(report,dict(status='candidate-structure-verified-not-opened-or-rendered',
              files=files,hashes=hashes,template_sha256=template_hash,channels=len(tr),notes=len(tr),
-             absolute_candidate='publish/Remake.flp',relative_candidate='work/Remake.flp',
+             absolute_candidate='publish/Remake.flp',portable_source='work/Remake.flp',
+             portable_open='Remake.zip',archive_members=archive_members,
              archive='Remake.zip',archive_sha256=sha(bundle),native_open=False,native_render=False))
         committed=[]
         try:
@@ -290,10 +291,16 @@ def discover(args):
     if len(found)!=1:raise ValueError('Specify --template PATH/Basic.flp from installed FL20. Found '+str(sorted(map(str,found))))
     return found.pop()
 
+def grid_frame(tick,bpm):
+    # Exact nearest-even sample boundary; an accepted FL tempo is an integer milli-BPM.
+    q,r=divmod(tick*60*44100*1000,96*round(bpm*1000))
+    den=96*round(bpm*1000)
+    return q+int(2*r>den or (2*r==den and q%2==1))
+
 def timeline(c,tr,mapping):
-    n=c['source_frames'];step=60*44100/(96*bpm)
+    n=c['source_frames']
     if c['ppq']!=96 or c['meter']!='4/4' or c['segmentation'] not in ('bar','transient'):raise ValueError('Invalid grid')
-    if not asint(n) or not round((bars-1)*384*step)<n<=round(bars*384*step):raise ValueError('Wrong duration')
+    if not asint(n) or not grid_frame((bars-1)*384,bpm)<n<=grid_frame(bars*384,bpm):raise ValueError('Wrong duration')
     size,extra=divmod(len(tr),len(titles))
     if extra or not bars<=size<=2*bars:raise ValueError('Wrong lane count')
     for lane,label in enumerate(titles):
@@ -302,11 +309,11 @@ def timeline(c,tr,mapping):
             idx=lane*size+i
             t=tr[idx];m=mapping[idx]
             pos,d,key,v=t['notes'][0]
-            start=round(tick*step);end=min(n,round((tick+d)*step))
+            start=grid_frame(tick,bpm);end=min(n,grid_frame(tick+d,bpm))
             if tick%384 and (c['segmentation']=='bar' or tick%24 or not 96<=tick%384<=288):
                 raise ValueError('Invalid subdivision')
             if end<n and (tick+d)%384 and tick%384:raise ValueError('Too many subdivisions')
-            if end==n and round((tick+d-1)*step)>=n:raise ValueError('Invalid final duration')
+            if end==n and grid_frame(tick+d-1,bpm)>=n:raise ValueError('Invalid final duration')
             if (t['j']!=lane or pos!=tick or d<=0 or (tick%384)+d>384 or start>=end
                 or (key,v,t['root'],t['vol'])!=(60,100,60,12800)
                 or t['path']!=f'publish/Sounds/{lane+1:02d}_{i+1:04d}.wav'
@@ -324,7 +331,7 @@ def verify(e,tr,inline):
     if (ints(156)!=[round(bpm*1000)] or ints(9)!=[1] or ints(64)!=list(range(len(tr)))
         or ints(22)!=[t['j']+1 for t in tr] or len(values(238))!=500):
         raise ValueError('Tempo, transport, channel or mixer mismatch')
-    paths=['../publish/Sounds/'+Path(t['path']).name if inline else t['path'] for t in tr]
+    paths=[Path(t['path']).name if inline else t['path'] for t in tr]
     if values(196)!=[(p+chr(0)).encode('utf-16le') for p in paths]:raise ValueError('Wrong sampler order')
     patterns={int.from_bytes(e[i-1][1],'little'):v for i,(tag,v) in enumerate(e) if tag==224 and e[i-1][0]==65}
     pl,=values(233)
@@ -339,21 +346,19 @@ def verify(e,tr,inline):
             seen.add(j)
     if len(seen)!=len(tr) or used!=set(patterns):raise ValueError('Incomplete playlist')
 
-def archive(job,bundle,hashes,alt,files,template_hash):
-    # Keep the relative candidate's original directory topology.
-    members={p:h for p,h in hashes.items() if p!='publish/Remake.flp'}
-    members.update({'publish/Sounds/'+p:h for p,h in files.items()})
-    manifest=dict(open='work/Remake.flp',sha256=members,template_sha256=template_hash,
-        A='work/ref.wav',B='work/dry.wav',status='structural only, no DAW open or render')
-    data=json.dumps(manifest,indent=2).encode()
-    with zipfile.ZipFile(bundle,'x') as z:
-        z.writestr('manifest.json',data)
-        for p in members:z.write(alt if p=='work/Remake.flp' else local(job,p),p)
+def archive(job,bundle,alt,files):
+    # Native FL project ZIP: project and uniquely named WAVs at the archive root.
+    # Keep A/B and provenance in the local job; never package them as playback samples.
+    members={'Remake.flp':sha(alt),**files}
+    with zipfile.ZipFile(bundle,'x',compression=zipfile.ZIP_DEFLATED) as z:
+        z.write(alt,'Remake.flp')
+        for name in files:z.write(local(job,'publish/Sounds/'+name),name)
     with zipfile.ZipFile(bundle) as z:
-        if z.namelist()!=['manifest.json',*members] or z.read('manifest.json')!=data:raise ValueError('Bad archive')
+        if z.namelist()!=list(members) or z.testzip() is not None:raise ValueError('Bad archive')
         for p,h in members.items():
             with z.open(p) as f:
                 if hashlib.file_digest(f,'sha256').hexdigest()!=h:raise ValueError('Bad archive member '+p)
+    return members
 
 def main():
     p=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
